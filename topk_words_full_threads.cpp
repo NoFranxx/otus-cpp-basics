@@ -9,7 +9,6 @@
 #include <iostream>
 #include <mutex>
 #include <queue>
-#include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -18,8 +17,6 @@
 const size_t TOPK = 10;
 
 using Counter = std::unordered_map<std::string, std::size_t>;
-
-std::string tolower(const std::string& str);
 
 void count_words(const std::string& text, Counter& counter);
 
@@ -44,7 +41,7 @@ int main(int argc, char* argv[]) {
 	std::queue<std::string> tasks;
 	std::mutex queue_mutex;
 	std::condition_variable cv;
-	std::atomic<bool> done = false;
+	std::atomic<bool> done{false};
 
 	std::thread reader([&]() {
 		constexpr size_t CHUNK_SIZE = 1 << 20;
@@ -57,12 +54,35 @@ int main(int argc, char* argv[]) {
 				continue;
 			}
 
+			std::string remainder;
 			while (file.read(buf.data(), buf.size()) || file.gcount() > 0) {
-				std::string chunk(buf.data(), file.gcount());
-				{
+				std::streamsize bytes_read = file.gcount();
+				std::string chunk = remainder;
+				chunk.append(buf.data(), bytes_read);
+				
+				// Найти последний пробельный символ для корректного разбиения слов
+				size_t last_space = chunk.find_last_of(" \t\n\r");
+				
+				if (last_space != std::string::npos && !file.eof()) {
+					// Отправляем часть до последнего пробела
+					remainder = chunk.substr(last_space + 1);
+					chunk.resize(last_space + 1);
+				} else {
+					// Это последний чанк файла или не нашли пробел - отправляем всё
+					remainder.clear();
+				}
+				
+				if (!chunk.empty()) {
 					std::lock_guard<std::mutex> lock(queue_mutex);
 					tasks.push(std::move(chunk));
+					cv.notify_one();
 				}
+			}
+			
+			// Отправляем остаток, если есть
+			if (!remainder.empty()) {
+				std::lock_guard<std::mutex> lock(queue_mutex);
+				tasks.push(std::move(remainder));
 				cv.notify_one();
 			}
 		}
@@ -119,9 +139,23 @@ inline void tolower_inplace(std::string& s) noexcept {
 }
 
 void count_words(const std::string& text, Counter& counter) {
-	std::istringstream stream(text);
 	std::string word;
-	while (stream >> word) {
+	word.reserve(64);
+	
+	for (char ch : text) {
+		if (std::isspace(static_cast<unsigned char>(ch))) {
+			if (!word.empty()) {
+				tolower_inplace(word);
+				++counter[word];
+				word.clear();
+			}
+		} else {
+			word += ch;
+		}
+	}
+	
+	// Обработка последнего слова, если строка не заканчивается пробелом
+	if (!word.empty()) {
 		tolower_inplace(word);
 		++counter[word];
 	}
